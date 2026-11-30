@@ -22,23 +22,29 @@ permissions:
   packages: write
 
 jobs:
-  # Skip the build if all images already exist for this commit SHA.
+  # Which architectures this commit still needs: none when its images exist (a release retags them).
   check:
     runs-on: ubuntu-latest
     outputs:
-      exists: ${{ steps.check.outputs.exists }}
       short_sha: ${{ steps.sha.outputs.short_sha }}
+      ref: ${{ steps.sha.outputs.ref }}
+      version: ${{ steps.sha.outputs.version }}
+      build_arm64: ${{ steps.check.outputs.arm64 }}
+      build_amd64: ${{ steps.check.outputs.amd64 }}
     steps:
       - name: Compute short SHA
         id: sha
         env:
           FULL_SHA: ${{ github.event.client_payload.sha }}
+          REF: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
+          VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
         run: |
           if [ -n "$FULL_SHA" ]; then
             echo "short_sha=sha-${FULL_SHA:0:7}" >> "$GITHUB_OUTPUT"
           else
             echo "short_sha=" >> "$GITHUB_OUTPUT"
           fi
+          { echo "ref=$REF"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -52,263 +58,81 @@ jobs:
         env:
           SHORT_SHA: ${{ steps.sha.outputs.short_sha }}
         run: |
-          if [ -z "$SHORT_SHA" ]; then
-            echo "No commit SHA provided; a full build is required."
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           images=(meteroid-api meteroid-worker metering-api meteroid-web)
-          platforms=(linux/amd64 linux/arm64)
-          all_exist=true
-          for img in "${images[@]}"; do
-            ref="ghcr.io/meteroid-oss/${img}:${SHORT_SHA}"
-            raw=$(docker buildx imagetools inspect --raw "$ref" 2>/dev/null) || {
-              echo "❌ missing $ref"
-              all_exist=false
-              continue
-            }
-            for p in "${platforms[@]}"; do
-              if jq -e --arg os "${p%/*}" --arg arch "${p#*/}" \
-                '.manifests[]? | select(.platform.os==$os and .platform.architecture==$arch)' <<< "$raw" >/dev/null; then
-                echo "✅ $ref ($p)"
+          for arch in amd64 arm64; do
+            missing=false
+            for img in "${images[@]}"; do
+              ref="ghcr.io/meteroid-oss/${img}:${SHORT_SHA}"
+              raw=$( [ -n "$SHORT_SHA" ] && docker buildx imagetools inspect --raw "$ref" 2>/dev/null || echo '{}')
+              if jq -e --arg a "$arch" '.manifests[]? | select(.platform.os=="linux" and .platform.architecture==$a)' <<< "$raw" >/dev/null; then
+                echo "✅ $ref ($arch)"
               else
-                echo "❌ $ref missing $p"
-                all_exist=false
+                echo "❌ $ref missing $arch"; missing=true
               fi
             done
+            echo "$arch=$missing" >> "$GITHUB_OUTPUT"
           done
 
-          if [ "$all_exist" = "true" ]; then
-            echo "All images already exist for ${SHORT_SHA}; skipping build and retagging existing digests."
-          fi
-          echo "exists=$all_exist" >> "$GITHUB_OUTPUT"
-
-  build:
+  # arm64 is what staging runs: it gets the fast runner and publishes as soon as it is done.
+  build-arm64:
     needs: check
-    if: needs.check.outputs.exists != 'true'
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        platform:
-          - linux/amd64
-          - linux/arm64
-        # `former`: the Dockerfile of a commit before the worker rename.
-        image_type:
-          - name: meteroid-api
-            dockerfile: modules/meteroid/api.Dockerfile
-          - name: meteroid-worker
-            dockerfile: modules/meteroid/worker.Dockerfile
-            former: modules/meteroid/scheduler.Dockerfile
-          - name: metering-api
-            dockerfile: modules/metering/Dockerfile
-          - name: meteroid-web
-            dockerfile: modules/web/web-app/Dockerfile
-        include:
-          - platform: linux/amd64
-            mold_arch: x86_64
-            proto_arch: x86_64
-            grpc_health_probe_arch: amd64
-            prefix: amd64
-            runs_on: ubuntu-latest
-          - platform: linux/arm64
-            mold_arch: aarch64
-            proto_arch: aarch_64
-            grpc_health_probe_arch: arm64
-            prefix: arm64
-            runs_on: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runs_on }}
-    steps:
-      - name: Checkout enterprise repo
-        uses: actions/checkout@v6
-        with:
-          repository: meteroid-oss/enterprise
-          ref: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
-          token: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
+    if: needs.check.outputs.build_arm64 == 'true'
+    uses: ./.github/workflows/build-arch.yaml
+    secrets: inherit
+    with:
+      ref: ${{ needs.check.outputs.ref }}
+      arch: arm64
+      runs_on: ${{ vars.BUILD_RUNNER_ARM64 || 'ubuntu-24.04-arm' }}
+      version: ${{ needs.check.outputs.version || needs.check.outputs.short_sha }}
 
-      - name: Set up Cargo CI config
-        run: |
-          mkdir -p .cargo && ln -s ../.cargo-templates/ci.toml $_/config.toml
+  # amd64 is only needed by releases; built alongside so a release finds it.
+  build-amd64:
+    needs: check
+    if: needs.check.outputs.build_amd64 == 'true'
+    uses: ./.github/workflows/build-arch.yaml
+    secrets: inherit
+    with:
+      ref: ${{ needs.check.outputs.ref }}
+      arch: amd64
+      runs_on: ${{ vars.BUILD_RUNNER_AMD64 || 'ubuntu-latest' }}
+      version: ${{ needs.check.outputs.version || needs.check.outputs.short_sha }}
 
-      - name: Prepare env
-        env:
-          DOCKERFILE: ${{ matrix.image_type.dockerfile }}
-          FORMER: ${{ matrix.image_type.former }}
-        run: |
-          platform=${{ matrix.platform }}
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
-          if [ ! -f "$DOCKERFILE" ] && [ -n "$FORMER" ]; then DOCKERFILE=$FORMER; fi
-          echo "DOCKERFILE=$DOCKERFILE" >> "$GITHUB_ENV"
+  # Builds of main: the SHA's tags and tip with arm64, without waiting for amd64.
+  manifest-arm64:
+    needs: [check, build-arm64]
+    if: >-
+      always() && needs.check.result == 'success' && needs.check.outputs.version == '' &&
+      contains(fromJSON('["success", "skipped"]'), needs.build-arm64.result)
+    uses: ./.github/workflows/manifest.yaml
+    with:
+      short_sha: ${{ needs.check.outputs.short_sha }}
+      require: arm64
+      tip: ${{ needs.check.outputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        id: build
-        with:
-          context: .
-          file: ${{ env.DOCKERFILE }}
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            MOLD_ARCH=${{ matrix.mold_arch }}
-            PROTO_ARCH=${{ matrix.proto_arch }}
-            GRPC_HEALTH_PROBE_ARCH=${{ matrix.grpc_health_probe_arch }}
-            PROFILE=release
-            CI=${{ env.CI }}
-            METEROID_VERSION=${{ github.event.inputs.version_tag || github.event.client_payload.version || needs.check.outputs.short_sha }}
-            "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
-          push: true
-          # One scope per image and platform: a shared scope keeps only the last job's cache.
-          cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
-          cache-to: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
-          provenance: false
-          outputs: type=image,name=ghcr.io/meteroid-oss/${{ matrix.image_type.name }},push-by-digest=true,name-canonical=true,push=true,store=true
-
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests/${{ matrix.image_type.name }}
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${{ matrix.image_type.name }}/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v5
-        with:
-          name: digests-${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
-          path: /tmp/digests/${{ matrix.image_type.name }}/*
-          retention-days: 1
-
+  # Both architectures: a release's version tags and `latest`, or main's tags once amd64 is in.
   manifest:
-    needs: [check, build]
-    if: always() && needs.check.result == 'success' && (needs.check.outputs.exists == 'true' || needs.build.result == 'success')
-    # Each image is also published under its former name through 2.0. The worker keeps the
-    # plain name it had as the scheduler, which the old compose file and chart pull.
-    strategy:
-      matrix:
-        image_type:
-          - name: meteroid-api
-            former: meteroid-api-ee
-          - name: meteroid-worker
-            former: meteroid-scheduler-ee
-            alias: meteroid-scheduler
-          - name: metering-api
-            former: metering-api-ee
-          - name: meteroid-web
-            former: meteroid-web-ee
-    runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Build path: assemble the manifest from freshly pushed digests.
-      - name: Download digests
-        if: needs.check.outputs.exists != 'true'
-        uses: actions/download-artifact@v6
-        with:
-          path: /tmp/digests
-          pattern: digests-${{ matrix.image_type.name }}-*
-          merge-multiple: true
-
-      - name: Resolve source refs (build)
-        if: needs.check.outputs.exists != 'true'
-        working-directory: /tmp/digests
-        run: |
-          echo "SOURCE_REFS=$(printf 'ghcr.io/meteroid-oss/${{ matrix.image_type.name }}@sha256:%s ' *)" >> "$GITHUB_ENV"
-
-      # Reuse path: retag the existing per-SHA manifest.
-      - name: Resolve source refs (reuse)
-        if: needs.check.outputs.exists == 'true'
-        run: |
-          echo "SOURCE_REFS=ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:${{ needs.check.outputs.short_sha }}" >> "$GITHUB_ENV"
-
-      # The plain names held the AGPL images up to 1.0.0-rc7 (`latest` = 0.19.0): their semver
-      # tags and `latest` start with 2.0.0.
-      - name: Versions on the plain names
-        id: plain
-        run: |
-          major=$(sed -E 's/^v?([0-9]+)\..*/\1/' <<< "$VERSION")
-          if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 2 ]; then echo "semver=true"; else echo "semver=false"; fi >> "$GITHUB_OUTPUT"
-
-      - name: Docker meta (plain name)
-        id: plain-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ghcr.io/meteroid-oss/${{ matrix.image_type.name }}
-            ${{ matrix.image_type.alias && format('ghcr.io/meteroid-oss/{0}', matrix.image_type.alias) || '' }}
-          flavor: |
-            latest=${{ steps.plain.outputs.semver == 'true' && 'auto' || 'false' }}
-          tags: |
-            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
-            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
-            type=semver,pattern={{major}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
-            type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
-
-      - name: Docker meta (former name)
-        id: meteroid-docker
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ghcr.io/meteroid-oss/${{ matrix.image_type.former }}
-          tags: |
-            type=raw,value=${{ github.event.inputs.version_tag }},enable=${{ github.event.inputs.version_tag != '' }}
-            type=raw,value=${{ github.event.client_payload.version }},enable=${{ github.event.client_payload.version != '' }}
-            type=semver,pattern={{version}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
-
-      - name: Create and push manifest list
-        env:
-          PLAIN_JSON: ${{ steps.plain-meta.outputs.json }}
-          FORMER_JSON: ${{ steps.meteroid-docker.outputs.json }}
-        run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$PLAIN_JSON") \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$FORMER_JSON") \
-            $SOURCE_REFS
-
-      - name: Push tip tag
-        if: github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == '')
-        run: |
-          docker buildx imagetools create \
-            --tag ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:tip \
-            --tag ghcr.io/meteroid-oss/${{ matrix.image_type.former }}:tip \
-            ${{ matrix.image_type.alias && format('--tag ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }} \
-            $SOURCE_REFS
+    needs: [check, build-arm64, build-amd64, manifest-arm64]
+    if: >-
+      always() && needs.check.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.build-arm64.result) &&
+      contains(fromJSON('["success", "skipped"]'), needs.build-amd64.result) &&
+      (needs.check.outputs.version != '' || needs.build-amd64.result == 'success')
+    uses: ./.github/workflows/manifest.yaml
+    with:
+      short_sha: ${{ needs.check.outputs.short_sha }}
+      version: ${{ needs.check.outputs.version }}
+      require: amd64 arm64
+      tip: ${{ needs.check.outputs.version == '' && (needs.check.outputs.ref == 'main' || contains(github.event.client_payload.ref, 'main')) }}
 
   chart:
-    needs: [check, manifest]
-    # Releases publish X.Y.Z; main builds publish 0.0.0-sha-xxxxxxx for staging.
+    needs: [check, manifest-arm64, manifest]
+    # Releases publish X.Y.Z once both architectures are in; main builds publish
+    # 0.0.0-sha-xxxxxxx for staging, which runs arm64, as soon as it is.
     if: >-
-      always() && needs.manifest.result == 'success' &&
-      ((github.event.inputs.version_tag || github.event.client_payload.version) != '' ||
-       (needs.check.outputs.short_sha != '' && github.event.client_payload.ref == 'refs/heads/main'))
+      always() &&
+      ((needs.check.outputs.version != '' && needs.manifest.result == 'success') ||
+       (needs.check.outputs.version == '' && needs.manifest-arm64.result == 'success' &&
+        needs.check.outputs.short_sha != '' && github.event.client_payload.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
