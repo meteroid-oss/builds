@@ -45,8 +45,10 @@ jobs:
 
       - name: Require the combined Rust Dockerfile
         if: matrix.kind == 'rust'
+        env:
+          REF: ${{ inputs.ref }}
         run: |
-          test -f ee/images.Dockerfile || { echo "::error::ee/images.Dockerfile is missing at ${{ inputs.ref }}"; exit 1; }
+          test -f ee/images.Dockerfile || { echo "::error::ee/images.Dockerfile is missing at $REF"; exit 1; }
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
