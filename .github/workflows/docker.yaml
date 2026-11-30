@@ -174,8 +174,9 @@ jobs:
             METEROID_VERSION=${{ github.event.inputs.version_tag || github.event.client_payload.version || needs.check.outputs.short_sha }}
             "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          # One scope per image and platform: a shared scope keeps only the last job's cache.
+          cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
           provenance: false
           outputs: type=image,name=ghcr.io/meteroid-oss/${{ matrix.image_type.name }},push-by-digest=true,name-canonical=true,push=true,store=true
 
