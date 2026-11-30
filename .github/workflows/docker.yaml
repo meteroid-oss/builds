@@ -87,7 +87,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.exists != 'true'
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 8
