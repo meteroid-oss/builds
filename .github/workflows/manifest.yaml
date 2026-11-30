@@ -1,0 +1,137 @@
+name: Publish the manifests
+
+on:
+  workflow_call:
+    inputs:
+      short_sha:
+        required: false
+        type: string
+      version:
+        required: false
+        type: string
+      require:
+        description: 'Architectures every image must have, space separated'
+        required: true
+        type: string
+      tip:
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  manifest:
+    # Each image is also published under its former name through 2.0. The worker keeps the
+    # plain name it had as the scheduler, which the old compose file and chart pull.
+    strategy:
+      matrix:
+        image_type:
+          - name: meteroid-api
+            former: meteroid-api-ee
+          - name: meteroid-worker
+            former: meteroid-scheduler-ee
+            alias: meteroid-scheduler
+          - name: metering-api
+            former: metering-api-ee
+          - name: meteroid-web
+            former: meteroid-web-ee
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      SHORT_SHA: ${{ inputs.short_sha }}
+      IMAGE: ghcr.io/meteroid-oss/${{ matrix.image_type.name }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download this run's digests
+        uses: actions/download-artifact@v6
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+
+      # Per architecture: the digest built in this run, else the one the SHA's tag already holds.
+      - name: Resolve source refs
+        env:
+          REQUIRE: ${{ inputs.require }}
+        run: |
+          existing='{}'
+          if [ -n "$SHORT_SHA" ]; then
+            existing=$(docker buildx imagetools inspect --raw "$IMAGE:$SHORT_SHA" 2>/dev/null || echo '{}')
+          fi
+          refs=()
+          for arch in amd64 arm64; do
+            built=$(ls /tmp/digests/digests-*-"$arch"/${{ matrix.image_type.name }}/ 2>/dev/null | head -1)
+            if [ -n "$built" ]; then
+              refs+=("$IMAGE@sha256:$built"); echo "$arch: built in this run"
+            elif digest=$(jq -er --arg a "$arch" 'first(.manifests[]? | select(.platform.os=="linux" and .platform.architecture==$a) | .digest)' <<< "$existing"); then
+              refs+=("$IMAGE@$digest"); echo "$arch: from $SHORT_SHA"
+            elif [[ " $REQUIRE " == *" $arch "* ]]; then
+              echo "::error::${{ matrix.image_type.name }} has no $arch image"; exit 1
+            else
+              echo "$arch: none yet"
+            fi
+          done
+          echo "SOURCE_REFS=${refs[*]}" >> "$GITHUB_ENV"
+
+      # The plain names held the AGPL images up to 1.0.0-rc7 (`latest` = 0.19.0): their semver
+      # tags and `latest` start with 2.0.0.
+      - name: Versions on the plain names
+        id: plain
+        run: |
+          major=$(sed -E 's/^v?([0-9]+)\..*/\1/' <<< "$VERSION")
+          if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 2 ]; then echo "semver=true"; else echo "semver=false"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Docker meta (plain name)
+        id: plain-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/meteroid-oss/${{ matrix.image_type.name }}
+            ${{ matrix.image_type.alias && format('ghcr.io/meteroid-oss/{0}', matrix.image_type.alias) || '' }}
+          flavor: |
+            latest=${{ steps.plain.outputs.semver == 'true' && 'auto' || 'false' }}
+          tags: |
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
+            type=semver,pattern={{major}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
+            type=raw,value=${{ env.SHORT_SHA }},enable=${{ env.SHORT_SHA != '' }}
+
+      - name: Docker meta (former name)
+        id: meteroid-docker
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/meteroid-oss/${{ matrix.image_type.former }}
+          tags: |
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}},value=${{ env.VERSION }}
+            type=raw,value=${{ env.SHORT_SHA }},enable=${{ env.SHORT_SHA != '' }}
+
+      - name: Create and push manifest list
+        env:
+          PLAIN_JSON: ${{ steps.plain-meta.outputs.json }}
+          FORMER_JSON: ${{ steps.meteroid-docker.outputs.json }}
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$PLAIN_JSON") \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$FORMER_JSON") \
+            $SOURCE_REFS
+
+      - name: Push tip tag
+        if: inputs.tip
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:tip \
+            --tag ghcr.io/meteroid-oss/${{ matrix.image_type.former }}:tip \
+            ${{ matrix.image_type.alias && format('--tag ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }} \
+            $SOURCE_REFS

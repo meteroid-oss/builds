@@ -1,0 +1,144 @@
+name: Build one architecture
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      arch:
+        description: 'amd64 or arm64'
+        required: true
+        type: string
+      runs_on:
+        required: true
+        type: string
+      version:
+        description: 'Reported by the anonymous instance report'
+        required: false
+        type: string
+
+jobs:
+  build:
+    name: ${{ matrix.kind }} (${{ inputs.arch }})
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [rust, web]
+    env:
+      PLATFORM: linux/${{ inputs.arch }}
+      RUST_BUILD_ARGS: |
+        PROTO_ARCH=${{ inputs.arch == 'arm64' && 'aarch_64' || 'x86_64' }}
+        GRPC_HEALTH_PROBE_ARCH=${{ inputs.arch }}
+        PROFILE=release
+        METEROID_VERSION=${{ inputs.version }}
+        "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
+    steps:
+      - name: Checkout enterprise repo
+        uses: actions/checkout@v6
+        with:
+          repository: meteroid-oss/enterprise
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
+
+      - name: Require the combined Rust Dockerfile
+        if: matrix.kind == 'rust'
+        run: |
+          test -f ee/images.Dockerfile || { echo "::error::ee/images.Dockerfile is missing at ${{ inputs.ref }}"; exit 1; }
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The three Rust images are targets over one builder stage: the first compiles, the others
+      # reuse it from the local BuildKit cache. Only the last exports the cache.
+      - name: meteroid-api
+        id: api
+        if: matrix.kind == 'rust'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ee/images.Dockerfile
+          target: meteroid-api
+          platforms: ${{ env.PLATFORM }}
+          build-args: ${{ env.RUST_BUILD_ARGS }}
+          cache-from: type=gha,scope=rust-${{ inputs.arch }}
+          provenance: false
+          outputs: type=image,name=ghcr.io/meteroid-oss/meteroid-api,push-by-digest=true,name-canonical=true,push=true
+
+      - name: meteroid-worker
+        id: worker
+        if: matrix.kind == 'rust'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ee/images.Dockerfile
+          target: meteroid-worker
+          platforms: ${{ env.PLATFORM }}
+          build-args: ${{ env.RUST_BUILD_ARGS }}
+          cache-from: type=gha,scope=rust-${{ inputs.arch }}
+          provenance: false
+          outputs: type=image,name=ghcr.io/meteroid-oss/meteroid-worker,push-by-digest=true,name-canonical=true,push=true
+
+      - name: metering-api
+        id: metering
+        if: matrix.kind == 'rust'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ee/images.Dockerfile
+          target: metering-api
+          platforms: ${{ env.PLATFORM }}
+          build-args: ${{ env.RUST_BUILD_ARGS }}
+          cache-from: type=gha,scope=rust-${{ inputs.arch }}
+          cache-to: type=gha,scope=rust-${{ inputs.arch }},mode=max,ignore-error=true
+          provenance: false
+          outputs: type=image,name=ghcr.io/meteroid-oss/metering-api,push-by-digest=true,name-canonical=true,push=true
+
+      - name: meteroid-web
+        id: web
+        if: matrix.kind == 'web'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: modules/web/web-app/Dockerfile
+          platforms: ${{ env.PLATFORM }}
+          cache-from: type=gha,scope=web-${{ inputs.arch }}
+          cache-to: type=gha,scope=web-${{ inputs.arch }},mode=max,ignore-error=true
+          provenance: false
+          outputs: type=image,name=ghcr.io/meteroid-oss/meteroid-web,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digests
+        env:
+          DIGESTS: >-
+            meteroid-api=${{ steps.api.outputs.digest }}
+            meteroid-worker=${{ steps.worker.outputs.digest }}
+            metering-api=${{ steps.metering.outputs.digest }}
+            meteroid-web=${{ steps.web.outputs.digest }}
+        run: |
+          for pair in $DIGESTS; do
+            image=${pair%%=*} digest=${pair#*=}
+            [ -n "$digest" ] || continue
+            mkdir -p "/tmp/digests/$image" && touch "/tmp/digests/$image/${digest#sha256:}"
+          done
+
+      - name: Upload digests
+        uses: actions/upload-artifact@v5
+        with:
+          name: digests-${{ matrix.kind }}-${{ inputs.arch }}
+          path: /tmp/digests
+          retention-days: 1
