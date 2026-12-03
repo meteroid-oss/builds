@@ -128,10 +128,6 @@ jobs:
           ref: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
           token: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
 
-      - name: Set up Cargo CI config
-        run: |
-          mkdir -p .cargo && ln -s ../.cargo-templates/ci.toml $_/config.toml
-
       - name: Prepare env
         env:
           DOCKERFILE: ${{ matrix.image_type.dockerfile }}
