@@ -112,13 +112,13 @@ jobs:
             proto_arch: x86_64
             grpc_health_probe_arch: amd64
             prefix: amd64
-            runs_on: ubicloud-standard-8
+            runs_on: ubuntu-latest
           - platform: linux/arm64
             mold_arch: aarch64
             proto_arch: aarch_64
             grpc_health_probe_arch: arm64
             prefix: arm64
-            runs_on: ubicloud-standard-8-arm
+            runs_on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs_on }}
     steps:
       - name: Checkout enterprise repo
