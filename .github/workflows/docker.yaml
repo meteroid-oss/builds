@@ -154,6 +154,10 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The cache's URL and token, which sccache needs inside the build.
+      - name: Expose the GitHub Actions runtime
+        uses: crazy-max/ghaction-github-runtime@v3
+
       - name: Build and push
         uses: docker/build-push-action@v6
         id: build
@@ -169,6 +173,9 @@ jobs:
             CI=${{ env.CI }}
             METEROID_VERSION=${{ github.event.inputs.version_tag || github.event.client_payload.version || needs.check.outputs.short_sha }}
             "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
+          secret-envs: |
+            ACTIONS_RESULTS_URL=ACTIONS_RESULTS_URL
+            ACTIONS_RUNTIME_TOKEN=ACTIONS_RUNTIME_TOKEN
           push: true
           # One scope per image and platform: a shared scope keeps only the last job's cache.
           cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
