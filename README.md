@@ -45,6 +45,27 @@ an install that pulls `latest` moves all its images together.
 The [Meteroid repository](https://github.com/meteroid-oss/meteroid) is AGPL-3.0 licensed; build the open-source
 edition yourself from its Dockerfiles with `EDITION=oss`.
 
+## Image Security
+
+- **Signed**: every published image is signed with [Sigstore cosign](https://docs.sigstore.dev/) (keyless, GitHub OIDC).
+- **SBOM and provenance**: each platform carries an SPDX SBOM and a SLSA provenance attestation, both covered by the signature.
+- **Scanned**: every build is scanned with [Trivy](https://trivy.dev/) before it is tagged; fixable critical vulnerabilities block the release.
+
+Verify a signature:
+
+```bash
+cosign verify ghcr.io/meteroid-oss/meteroid-api:latest \
+  --certificate-identity https://github.com/meteroid-oss/builds/.github/workflows/docker.yaml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Read the SBOM and the provenance:
+
+```bash
+docker buildx imagetools inspect ghcr.io/meteroid-oss/meteroid-api:latest --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/meteroid-oss/meteroid-api:latest --format '{{ json .Provenance }}'
+```
+
 ## Helm Chart
 
 Each release also publishes a Helm chart pinned to that release's images:

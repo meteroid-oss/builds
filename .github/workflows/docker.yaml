@@ -21,6 +21,10 @@ permissions:
   contents: read
   packages: write
 
+env:
+  TRIVY_VERSION: v0.76.1
+  TRIVY_FAIL_SEVERITY: CRITICAL
+
 jobs:
   # Skip the build if all images already exist for this commit SHA.
   check:
@@ -184,7 +188,8 @@ jobs:
           # One scope per image and platform: a shared scope keeps only the last job's cache.
           cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
-          provenance: false
+          provenance: mode=max
+          sbom: true
           outputs: type=image,name=ghcr.io/meteroid-oss/${{ matrix.image_type.name }},push-by-digest=true,name-canonical=true,push=true,store=true
 
       - name: Export digest
@@ -218,9 +223,19 @@ jobs:
           - name: meteroid-web
             former: meteroid-web-ee
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     env:
       VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
     steps:
+      - name: Checkout scan policy
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .trivyignore
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -251,6 +266,30 @@ jobs:
         if: needs.check.outputs.exists == 'true'
         run: |
           echo "SOURCE_REFS=ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:${{ needs.check.outputs.short_sha }}" >> "$GITHUB_ENV"
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      # Runs before tagging: a fixable vulnerability at TRIVY_FAIL_SEVERITY blocks the release.
+      - name: Scan images
+        run: |
+          for ref in $SOURCE_REFS; do
+            platforms=$(docker buildx imagetools inspect --raw "$ref" \
+              | jq -r '.manifests[]?.platform | select(.os != "unknown") | "\(.os)/\(.architecture)"')
+            for platform in ${platforms:-default}; do
+              args=(--quiet --ignore-unfixed)
+              [ "$platform" = default ] || args+=(--platform "$platform")
+              {
+                echo "### \`$ref\` ($platform)"
+                echo '```'
+                trivy image "${args[@]}" --severity HIGH,CRITICAL "$ref"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              trivy image "${args[@]}" --severity "$TRIVY_FAIL_SEVERITY" --exit-code 1 "$ref"
+            done
+          done
 
       # The plain names held the AGPL images up to 1.0.0-rc7 (`latest` = 0.19.0): their semver
       # tags and `latest` start with 2.0.0.
@@ -301,6 +340,7 @@ jobs:
             $SOURCE_REFS
 
       - name: Push tip tag
+        id: tip
         if: github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == '')
         run: |
           docker buildx imagetools create \
@@ -308,6 +348,28 @@ jobs:
             --tag ghcr.io/meteroid-oss/${{ matrix.image_type.former }}:tip \
             ${{ matrix.image_type.alias && format('--tag ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }} \
             $SOURCE_REFS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # The signature covers the index, so also its SBOM and provenance attestations.
+      - name: Sign images
+        env:
+          PLAIN_JSON: ${{ steps.plain-meta.outputs.json }}
+          FORMER_JSON: ${{ steps.meteroid-docker.outputs.json }}
+          TIP_REFS: >-
+            ${{ steps.tip.outcome == 'success' && format('ghcr.io/meteroid-oss/{0}:tip ghcr.io/meteroid-oss/{1}:tip', matrix.image_type.name, matrix.image_type.former) || '' }}
+            ${{ steps.tip.outcome == 'success' && matrix.image_type.alias && format('ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }}
+        run: |
+          declare -A signed
+          for ref in $(jq -r '.tags[]' <<< "$PLAIN_JSON") $(jq -r '.tags[]' <<< "$FORMER_JSON") $TIP_REFS; do
+            repo=${ref%:*}
+            digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+            [ -z "${signed[$repo@$digest]:-}" ] || continue
+            cosign sign --yes "$repo@$digest"
+            signed[$repo@$digest]=1
+            echo "Signed \`$repo@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   chart:
     needs: [check, manifest]
