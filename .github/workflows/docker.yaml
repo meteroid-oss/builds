@@ -12,14 +12,22 @@ on:
         required: false
   repository_dispatch:
     types: [build]
+  # Weekly rebuild of the latest release on patched base images. Exact version tags stay
+  # immutable: the rebuild moves the floating tags (X.Y, X, latest) and gets vX.Y.Z-YYYYMMDD.
+  schedule:
+    - cron: "23 4 * * 1"
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.event.inputs.ref || github.event.client_payload.ref || 'main' }}"
+  group: "${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled' || github.event.inputs.ref || github.event.client_payload.ref || 'main' }}"
   cancel-in-progress: false
 
 permissions:
   contents: read
   packages: write
+
+env:
+  TRIVY_VERSION: v0.76.1
+  TRIVY_FAIL_SEVERITY: CRITICAL
 
 jobs:
   # Skip the build if all images already exist for this commit SHA.
@@ -27,18 +35,30 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       exists: ${{ steps.check.outputs.exists }}
-      short_sha: ${{ steps.sha.outputs.short_sha }}
+      short_sha: ${{ steps.target.outputs.short_sha }}
+      ref: ${{ steps.target.outputs.ref }}
+      version: ${{ steps.target.outputs.version }}
     steps:
-      - name: Compute short SHA
-        id: sha
+      # A scheduled run has no short SHA: it always rebuilds, and publishes no sha- tag.
+      - name: Resolve build target
+        id: target
         env:
+          GH_TOKEN: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
+          VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
           FULL_SHA: ${{ github.event.client_payload.sha }}
         run: |
-          if [ -n "$FULL_SHA" ]; then
-            echo "short_sha=sha-${FULL_SHA:0:7}" >> "$GITHUB_OUTPUT"
-          else
-            echo "short_sha=" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = schedule ]; then
+            VERSION=$(gh api repos/meteroid-oss/enterprise/releases/latest --jq .tag_name)
+            REF=$(gh api "repos/meteroid-oss/enterprise/commits/$VERSION" --jq .sha)
+            FULL_SHA=
           fi
+          {
+            echo "ref=$REF"
+            echo "version=$VERSION"
+            echo "short_sha=${FULL_SHA:+sha-${FULL_SHA:0:7}}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -50,7 +70,7 @@ jobs:
       - name: Check existing images
         id: check
         env:
-          SHORT_SHA: ${{ steps.sha.outputs.short_sha }}
+          SHORT_SHA: ${{ steps.target.outputs.short_sha }}
         run: |
           if [ -z "$SHORT_SHA" ]; then
             echo "No commit SHA provided; a full build is required."
@@ -125,7 +145,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: meteroid-oss/enterprise
-          ref: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
+          ref: ${{ needs.check.outputs.ref }}
           token: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
 
       - name: Prepare env
@@ -175,16 +195,19 @@ jobs:
             GRPC_HEALTH_PROBE_ARCH=${{ matrix.grpc_health_probe_arch }}
             PROFILE=release
             CI=${{ env.CI }}
-            METEROID_VERSION=${{ github.event.inputs.version_tag || github.event.client_payload.version || needs.check.outputs.short_sha }}
+            METEROID_VERSION=${{ needs.check.outputs.version || needs.check.outputs.short_sha }}
             "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
           secret-envs: |
             ACTIONS_RESULTS_URL=ACTIONS_RESULTS_URL
             ACTIONS_RUNTIME_TOKEN=ACTIONS_RUNTIME_TOKEN
           push: true
+          pull: true
+          no-cache-filters: runtime
           # One scope per image and platform: a shared scope keeps only the last job's cache.
           cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
-          provenance: false
+          provenance: mode=max
+          sbom: true
           outputs: type=image,name=ghcr.io/meteroid-oss/${{ matrix.image_type.name }},push-by-digest=true,name-canonical=true,push=true,store=true
 
       - name: Export digest
@@ -218,9 +241,20 @@ jobs:
           - name: meteroid-web
             former: meteroid-web-ee
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     env:
-      VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
+      VERSION: ${{ needs.check.outputs.version }}
+      SCHEDULED: ${{ github.event_name == 'schedule' }}
     steps:
+      - name: Checkout scan policy
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .trivyignore
+          sparse-checkout-cone-mode: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -252,6 +286,30 @@ jobs:
         run: |
           echo "SOURCE_REFS=ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:${{ needs.check.outputs.short_sha }}" >> "$GITHUB_ENV"
 
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      # Runs before tagging: a fixable vulnerability at TRIVY_FAIL_SEVERITY blocks the release.
+      - name: Scan images
+        run: |
+          for ref in $SOURCE_REFS; do
+            platforms=$(docker buildx imagetools inspect --raw "$ref" \
+              | jq -r '.manifests[]?.platform | select(.os != "unknown") | "\(.os)/\(.architecture)"')
+            for platform in ${platforms:-default}; do
+              args=(--quiet --ignore-unfixed)
+              [ "$platform" = default ] || args+=(--platform "$platform")
+              {
+                echo "### \`$ref\` ($platform)"
+                echo '```'
+                trivy image "${args[@]}" --severity HIGH,CRITICAL "$ref"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              trivy image "${args[@]}" --severity "$TRIVY_FAIL_SEVERITY" --exit-code 1 "$ref"
+            done
+          done
+
       # The plain names held the AGPL images up to 1.0.0-rc7 (`latest` = 0.19.0): their semver
       # tags and `latest` start with 2.0.0.
       - name: Versions on the plain names
@@ -270,11 +328,12 @@ jobs:
           flavor: |
             latest=${{ steps.plain.outputs.semver == 'true' && 'auto' || 'false' }}
           tags: |
-            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
-            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' && env.SCHEDULED != 'true' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' && env.SCHEDULED != 'true' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
             type=semver,pattern={{major}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
             type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
+            type=raw,value=${{ env.VERSION }}-{{date 'YYYYMMDD'}},enable=${{ env.SCHEDULED == 'true' }}
 
       - name: Docker meta (former name)
         id: meteroid-docker
@@ -283,12 +342,12 @@ jobs:
           images: |
             ghcr.io/meteroid-oss/${{ matrix.image_type.former }}
           tags: |
-            type=raw,value=${{ github.event.inputs.version_tag }},enable=${{ github.event.inputs.version_tag != '' }}
-            type=raw,value=${{ github.event.client_payload.version }},enable=${{ github.event.client_payload.version != '' }}
-            type=semver,pattern={{version}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' && env.SCHEDULED != 'true' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ env.SCHEDULED != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}},value=${{ env.VERSION }}
             type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
+            type=raw,value=${{ env.VERSION }}-{{date 'YYYYMMDD'}},enable=${{ env.SCHEDULED == 'true' }}
 
       - name: Create and push manifest list
         env:
@@ -301,13 +360,36 @@ jobs:
             $SOURCE_REFS
 
       - name: Push tip tag
-        if: github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == '')
+        id: tip
+        if: github.event_name != 'schedule' && (github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == ''))
         run: |
           docker buildx imagetools create \
             --tag ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:tip \
             --tag ghcr.io/meteroid-oss/${{ matrix.image_type.former }}:tip \
             ${{ matrix.image_type.alias && format('--tag ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }} \
             $SOURCE_REFS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # The signature covers the index, so also its SBOM and provenance attestations.
+      - name: Sign images
+        env:
+          PLAIN_JSON: ${{ steps.plain-meta.outputs.json }}
+          FORMER_JSON: ${{ steps.meteroid-docker.outputs.json }}
+          TIP_REFS: >-
+            ${{ steps.tip.outcome == 'success' && format('ghcr.io/meteroid-oss/{0}:tip ghcr.io/meteroid-oss/{1}:tip', matrix.image_type.name, matrix.image_type.former) || '' }}
+            ${{ steps.tip.outcome == 'success' && matrix.image_type.alias && format('ghcr.io/meteroid-oss/{0}:tip', matrix.image_type.alias) || '' }}
+        run: |
+          declare -A signed
+          for ref in $(jq -r '.tags[]' <<< "$PLAIN_JSON") $(jq -r '.tags[]' <<< "$FORMER_JSON") $TIP_REFS; do
+            repo=${ref%:*}
+            digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+            [ -z "${signed[$repo@$digest]:-}" ] || continue
+            cosign sign --yes "$repo@$digest"
+            signed[$repo@$digest]=1
+            echo "Signed \`$repo@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   chart:
     needs: [check, manifest]
