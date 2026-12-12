@@ -50,6 +50,9 @@ edition yourself from its Dockerfiles with `EDITION=oss`.
 - **Signed**: every published image is signed with [Sigstore cosign](https://docs.sigstore.dev/) (keyless, GitHub OIDC).
 - **SBOM and provenance**: each platform carries an SPDX SBOM and a SLSA provenance attestation, both covered by the signature.
 - **Scanned**: every build is scanned with [Trivy](https://trivy.dev/) before it is tagged; fixable critical vulnerabilities block the release.
+- **Fresh**: OS packages are upgraded on every build, and the latest release is rebuilt weekly on the latest base images.
+  Exact version tags (`2.0.0`) never change; the rebuild moves the floating tags (`2.0`, `2`, `latest`) and is also
+  tagged `v2.0.0-YYYYMMDD`.
 
 Verify a signature:
 

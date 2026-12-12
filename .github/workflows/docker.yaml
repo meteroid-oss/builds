@@ -12,9 +12,13 @@ on:
         required: false
   repository_dispatch:
     types: [build]
+  # Weekly rebuild of the latest release on patched base images. Exact version tags stay
+  # immutable: the rebuild moves the floating tags (X.Y, X, latest) and gets vX.Y.Z-YYYYMMDD.
+  schedule:
+    - cron: "23 4 * * 1"
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.event.inputs.ref || github.event.client_payload.ref || 'main' }}"
+  group: "${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled' || github.event.inputs.ref || github.event.client_payload.ref || 'main' }}"
   cancel-in-progress: false
 
 permissions:
@@ -31,18 +35,30 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       exists: ${{ steps.check.outputs.exists }}
-      short_sha: ${{ steps.sha.outputs.short_sha }}
+      short_sha: ${{ steps.target.outputs.short_sha }}
+      ref: ${{ steps.target.outputs.ref }}
+      version: ${{ steps.target.outputs.version }}
     steps:
-      - name: Compute short SHA
-        id: sha
+      # A scheduled run has no short SHA: it always rebuilds, and publishes no sha- tag.
+      - name: Resolve build target
+        id: target
         env:
+          GH_TOKEN: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
+          VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
           FULL_SHA: ${{ github.event.client_payload.sha }}
         run: |
-          if [ -n "$FULL_SHA" ]; then
-            echo "short_sha=sha-${FULL_SHA:0:7}" >> "$GITHUB_OUTPUT"
-          else
-            echo "short_sha=" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = schedule ]; then
+            VERSION=$(gh api repos/meteroid-oss/enterprise/releases/latest --jq .tag_name)
+            REF=$(gh api "repos/meteroid-oss/enterprise/commits/$VERSION" --jq .sha)
+            FULL_SHA=
           fi
+          {
+            echo "ref=$REF"
+            echo "version=$VERSION"
+            echo "short_sha=${FULL_SHA:+sha-${FULL_SHA:0:7}}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -54,7 +70,7 @@ jobs:
       - name: Check existing images
         id: check
         env:
-          SHORT_SHA: ${{ steps.sha.outputs.short_sha }}
+          SHORT_SHA: ${{ steps.target.outputs.short_sha }}
         run: |
           if [ -z "$SHORT_SHA" ]; then
             echo "No commit SHA provided; a full build is required."
@@ -129,7 +145,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: meteroid-oss/enterprise
-          ref: ${{ github.event.inputs.ref || github.event.client_payload.sha || github.event.client_payload.ref || 'main' }}
+          ref: ${{ needs.check.outputs.ref }}
           token: ${{ secrets.ENTERPRISE_REPO_TOKEN }}
 
       - name: Prepare env
@@ -179,12 +195,14 @@ jobs:
             GRPC_HEALTH_PROBE_ARCH=${{ matrix.grpc_health_probe_arch }}
             PROFILE=release
             CI=${{ env.CI }}
-            METEROID_VERSION=${{ github.event.inputs.version_tag || github.event.client_payload.version || needs.check.outputs.short_sha }}
+            METEROID_VERSION=${{ needs.check.outputs.version || needs.check.outputs.short_sha }}
             "LICENSE_PUBLIC_KEY_PEM=${{ secrets.LICENSE_PUBLIC_KEY_PEM }}"
           secret-envs: |
             ACTIONS_RESULTS_URL=ACTIONS_RESULTS_URL
             ACTIONS_RUNTIME_TOKEN=ACTIONS_RUNTIME_TOKEN
           push: true
+          pull: true
+          no-cache-filters: runtime
           # One scope per image and platform: a shared scope keeps only the last job's cache.
           cache-from: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,scope=${{ matrix.image_type.name }}-${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
@@ -228,7 +246,8 @@ jobs:
       packages: write
       id-token: write
     env:
-      VERSION: ${{ github.event.inputs.version_tag || github.event.client_payload.version }}
+      VERSION: ${{ needs.check.outputs.version }}
+      SCHEDULED: ${{ github.event_name == 'schedule' }}
     steps:
       - name: Checkout scan policy
         uses: actions/checkout@v6
@@ -309,11 +328,12 @@ jobs:
           flavor: |
             latest=${{ steps.plain.outputs.semver == 'true' && 'auto' || 'false' }}
           tags: |
-            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' }}
-            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' && env.SCHEDULED != 'true' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' && env.SCHEDULED != 'true' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
             type=semver,pattern={{major}},value=${{ env.VERSION }},enable=${{ steps.plain.outputs.semver == 'true' }}
             type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
+            type=raw,value=${{ env.VERSION }}-{{date 'YYYYMMDD'}},enable=${{ env.SCHEDULED == 'true' }}
 
       - name: Docker meta (former name)
         id: meteroid-docker
@@ -322,12 +342,12 @@ jobs:
           images: |
             ghcr.io/meteroid-oss/${{ matrix.image_type.former }}
           tags: |
-            type=raw,value=${{ github.event.inputs.version_tag }},enable=${{ github.event.inputs.version_tag != '' }}
-            type=raw,value=${{ github.event.client_payload.version }},enable=${{ github.event.client_payload.version != '' }}
-            type=semver,pattern={{version}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
-            type=semver,pattern={{major}},value=${{ github.event.inputs.version_tag || github.event.client_payload.version }}
+            type=raw,value=${{ env.VERSION }},enable=${{ env.VERSION != '' && env.SCHEDULED != 'true' }}
+            type=semver,pattern={{version}},value=${{ env.VERSION }},enable=${{ env.SCHEDULED != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}},value=${{ env.VERSION }}
             type=raw,value=${{ needs.check.outputs.short_sha }},enable=${{ needs.check.outputs.short_sha != '' }}
+            type=raw,value=${{ env.VERSION }}-{{date 'YYYYMMDD'}},enable=${{ env.SCHEDULED == 'true' }}
 
       - name: Create and push manifest list
         env:
@@ -341,7 +361,7 @@ jobs:
 
       - name: Push tip tag
         id: tip
-        if: github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == '')
+        if: github.event_name != 'schedule' && (github.event.inputs.ref == 'main' || contains(github.event.client_payload.ref, 'main') || (github.event.inputs.ref == '' && github.event.client_payload.ref == ''))
         run: |
           docker buildx imagetools create \
             --tag ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:tip \
