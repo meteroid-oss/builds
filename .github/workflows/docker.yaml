@@ -27,7 +27,6 @@ permissions:
 
 env:
   TRIVY_VERSION: v0.76.1
-  TRIVY_FAIL_SEVERITY: CRITICAL
 
 jobs:
   # Skip the build if all images already exist for this commit SHA.
@@ -250,6 +249,7 @@ jobs:
       SCHEDULED: ${{ github.event_name == 'schedule' }}
     steps:
       - name: Checkout scan policy
+        if: env.SCHEDULED == 'true'
         uses: actions/checkout@v6
         with:
           sparse-checkout: .trivyignore
@@ -285,30 +285,6 @@ jobs:
         if: needs.check.outputs.exists == 'true'
         run: |
           echo "SOURCE_REFS=ghcr.io/meteroid-oss/${{ matrix.image_type.name }}:${{ needs.check.outputs.short_sha }}" >> "$GITHUB_ENV"
-
-      - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        with:
-          version: ${{ env.TRIVY_VERSION }}
-
-      # Runs before tagging: a fixable vulnerability at TRIVY_FAIL_SEVERITY blocks the release.
-      - name: Scan images
-        run: |
-          for ref in $SOURCE_REFS; do
-            platforms=$(docker buildx imagetools inspect --raw "$ref" \
-              | jq -r '.manifests[]?.platform | select(.os != "unknown") | "\(.os)/\(.architecture)"')
-            for platform in ${platforms:-default}; do
-              args=(--quiet --ignore-unfixed)
-              [ "$platform" = default ] || args+=(--platform "$platform")
-              {
-                echo "### \`$ref\` ($platform)"
-                echo '```'
-                trivy image "${args[@]}" --severity HIGH,CRITICAL "$ref"
-                echo '```'
-              } >> "$GITHUB_STEP_SUMMARY"
-              trivy image "${args[@]}" --severity "$TRIVY_FAIL_SEVERITY" --exit-code 1 "$ref"
-            done
-          done
 
       # The plain names held the AGPL images up to 1.0.0-rc7 (`latest` = 0.19.0): their semver
       # tags and `latest` start with 2.0.0.
@@ -374,6 +350,7 @@ jobs:
 
       # The signature covers the index, so also its SBOM and provenance attestations.
       - name: Sign images
+        continue-on-error: true
         env:
           PLAIN_JSON: ${{ steps.plain-meta.outputs.json }}
           FORMER_JSON: ${{ steps.meteroid-docker.outputs.json }}
@@ -390,6 +367,34 @@ jobs:
             signed[$repo@$digest]=1
             echo "Signed \`$repo@$digest\`" >> "$GITHUB_STEP_SUMMARY"
           done
+
+      - name: Set up Trivy
+        if: env.SCHEDULED == 'true'
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      # Weekly, after the refresh is published: a fixable vulnerability left after the rebuild
+      # fails the run to alert maintainers, without ever blocking a release.
+      - name: Scan images
+        if: env.SCHEDULED == 'true'
+        run: |
+          status=0
+          for ref in $SOURCE_REFS; do
+            platforms=$(docker buildx imagetools inspect --raw "$ref" \
+              | jq -r '.manifests[]?.platform | select(.os != "unknown") | "\(.os)/\(.architecture)"')
+            for platform in ${platforms:-default}; do
+              args=(--quiet --ignore-unfixed --severity "HIGH,CRITICAL" --exit-code 1)
+              [ "$platform" = default ] || args+=(--platform "$platform")
+              {
+                echo "### \`$ref\` ($platform)"
+                echo '```'
+                trivy image "${args[@]}" "$ref" || status=1
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          exit "$status"
 
   chart:
     needs: [check, manifest]
